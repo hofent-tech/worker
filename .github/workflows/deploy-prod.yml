@@ -145,7 +145,7 @@ jobs:
           client-secret: ${{ secrets.INFISICAL_CLIENT_SECRET }}
           project-slug: ${{ secrets.HOFENT_INFISICAL_PROJECT_SLUG }}
           env-slug: prod
-          secret-path: /deployment
+          secret-path: /backend
           export-type: env
 
       - name: Prepare SSH key

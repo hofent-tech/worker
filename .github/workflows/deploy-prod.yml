@@ -208,7 +208,6 @@ jobs:
         run: python3 -m pip install --disable-pip-version-check python-dotenv==1.0.1
 
       - name: Validate deployment files
-        id: deployment-files
         shell: bash
         env:
           IMAGE: ${{ needs.build-push.outputs.image }}
@@ -267,44 +266,23 @@ jobs:
           services = config["services"]
           image = os.environ["IMAGE"]
 
-          def select(label, names):
-              for name in names:
-                  if name in services:
-                      return name
-              raise SystemExit(f"Missing {label} service; expected one of: {', '.join(names)}")
-
-
-          required = ("db", "redis", "server")
-
-          for name in required:
+          for name in ("db", "redis", "server"):
               if name not in services:
                   raise SystemExit(f"Missing required service: {name}")
-              
+
               service = services[name]
-              
+
               if "build" in service:
                   raise SystemExit(f"{name} must use a prebuilt image")
-              
-              if name in ("db", "redis", "server"):
-                  healthcheck = service.get("healthcheck", {})
-              
-                  if not healthcheck or healthcheck.get("disable"):
-                      raise SystemExit(
-                          f"{name} must have an enabled healthcheck"
-                      )
-                  
-                  if healthcheck.get("test") in (["NONE"], "NONE"):
-                      raise SystemExit(
-                          f"{name} healthcheck must not be disabled"
-                      )
-                  
 
-          for name in ("server", worker, beat):
-              if services[name].get("image") != image:
-                  raise SystemExit(f"{name} must use the GHCR image built by this workflow")
+              healthcheck = service.get("healthcheck", {})
+              if not healthcheck or healthcheck.get("disable"):
+                  raise SystemExit(f"{name} must have an enabled healthcheck")
+              if healthcheck.get("test") in (["NONE"], "NONE"):
+                  raise SystemExit(f"{name} healthcheck must not be disabled")
 
-          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
-              output.write(f"worker={worker}\nbeat={beat}\n")
+          if services["server"].get("image") != image:
+              raise SystemExit("server must use the GHCR image built by this workflow")
           PYTHON
 
           echo "Environment file generated successfully"
@@ -342,8 +320,6 @@ jobs:
           IMAGE: ${{ needs.build-push.outputs.image }}
           GHCR_USERNAME: ${{ env.GHCR_USERNAME || github.actor }}
           GHCR_PAT: ${{ env.GHCR_PAT }}
-          WORKER_SERVICE: ${{ steps.deployment-files.outputs.worker }}
-          BEAT_SERVICE: ${{ steps.deployment-files.outputs.beat }}
 
         with:
           host: ${{ steps.ssh.outputs.host }}
@@ -352,7 +328,7 @@ jobs:
           fingerprint: ${{ env.DROPLET_SSH_FINGERPRINT }}
           command_timeout: 20m
 
-          envs: IMAGE,GHCR_USERNAME,GHCR_PAT,WORKER_SERVICE,BEAT_SERVICE
+          envs: IMAGE,GHCR_USERNAME,GHCR_PAT
 
           script: |
             set -euo pipefail
@@ -363,8 +339,6 @@ jobs:
             : "${IMAGE:?missing IMAGE}"
             : "${GHCR_USERNAME:?missing GHCR_USERNAME}"
             : "${GHCR_PAT:?missing GHCR_PAT}"
-            : "${WORKER_SERVICE:?missing WORKER_SERVICE}"
-            : "${BEAT_SERVICE:?missing BEAT_SERVICE}"
             DEPLOY_IMAGE="$IMAGE"
             # Compose must read IMAGE from the active .env, including after rollback.
             unset IMAGE
@@ -481,10 +455,8 @@ jobs:
             echo "========== DEPLOYING APPLICATION =========="
             docker compose --env-file .env -f docker-compose.yml \
               up -d --no-deps --no-build --pull never \
-              server "$WORKER_SERVICE" "$BEAT_SERVICE"
+              server
             wait_healthy server
-            wait_healthy "$WORKER_SERVICE"
-            wait_healthy "$BEAT_SERVICE"
 
             docker compose --env-file .env -f docker-compose.yml ps
             DEPLOY_SUCCEEDED=1

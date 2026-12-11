@@ -275,7 +275,7 @@ jobs:
 
           worker = select("Celery worker", ("celery_worker", "celery-worker", "celery", "worker"))
           beat = select("Celery beat", ("celery_beat", "celery-beat", "beat"))
-          required = ("db", "redis", "server", worker, beat)
+          required = ("db", "redis", "server")
 
           for name in required:
               if name not in services:

@@ -92,13 +92,13 @@ jobs:
           mkdir -p "$RUNNER_TEMP/hofent-deployment"
 
           cp "$COMPOSE_FILE" \
-            "$RUNNER_TEMP/hofent-deployment/docker-compose.next.yml"
+            "$RUNNER_TEMP/hofent-deployment/docker-compose.yml"
 
       - name: Upload Docker Compose artifact
         uses: actions/upload-artifact@v4
         with:
           name: hofent-deployment
-          path: ${{ runner.temp }}/hofent-deployment/docker-compose.next.yml
+          path: ${{ runner.temp }}/hofent-deployment/docker-compose.yml
           if-no-files-found: error
           retention-days: 7
           overwrite: true
@@ -157,7 +157,6 @@ jobs:
           : "${DROPLET_HOST:?missing DROPLET_HOST}"
           : "${DROPLET_USER:?missing DROPLET_USER}"
           : "${DROPLET_SSH_KEY:?missing DROPLET_SSH_KEY}"
-          : "${DROPLET_APP_DIR:?missing DROPLET_APP_DIR}"
           : "${GHCR_PAT:?missing GHCR_PAT}"
 
           key_path="$RUNNER_TEMP/hofent_django_deploy_key"
@@ -188,8 +187,8 @@ jobs:
           mkdir -p deployment
           chmod 700 deployment
           umask 077
-          touch deployment/.env.next
-          chmod 600 deployment/.env.next
+          touch deployment/.env
+          chmod 600 deployment/.env
 
       # Generate the application .env inside GitHub Actions.
       - name: Export application secrets from Infisical
@@ -202,13 +201,14 @@ jobs:
           env-slug: prod
           secret-path: /backend
           export-type: file
-          file-output-path: /deployment/.env.next
+          file-output-path: /deployment/.env
 
       - name: Install dotenv parser
         shell: bash
         run: python3 -m pip install --disable-pip-version-check python-dotenv==1.0.1
 
       - name: Validate deployment files
+        id: deployment-files
         shell: bash
         env:
           IMAGE: ${{ needs.build-push.outputs.image }}
@@ -216,12 +216,12 @@ jobs:
           set -euo pipefail
           umask 077
 
-          if [ ! -s deployment/.env.next ]; then
+          if [ ! -s deployment/.env ]; then
             echo "::error::Generated environment file is missing or empty"
             exit 1
           fi
 
-          if [ ! -s deployment/docker-compose.next.yml ]; then
+          if [ ! -s deployment/docker-compose.yml ]; then
             echo "::error::Docker Compose file is missing"
             exit 1
           fi
@@ -231,7 +231,7 @@ jobs:
           from pathlib import Path
           from dotenv.parser import parse_stream
           
-          path = Path("deployment/.env.next")
+          path = Path("deployment/.env")
           excluded = {
               "DROPLET_HOST", "DROPLET_USER", "DROPLET_SSH_KEY",
               "DROPLET_SSH_FINGERPRINT", "DROPLET_APP_DIR",
@@ -250,14 +250,64 @@ jobs:
               stream.write("".join(binding.original.string for binding in kept))
           PYTHON
 
-          printf '\nIMAGE=%s\n' "$IMAGE" >> deployment/.env.next
+          printf '\nIMAGE=%s\n' "$IMAGE" >> deployment/.env
 
-          chmod 600 deployment/.env.next
+          chmod 600 deployment/.env
+
+          docker compose --env-file deployment/.env \
+            -f deployment/docker-compose.yml config --format json \
+            > "$RUNNER_TEMP/hofent-compose.json"
+
+          python3 - <<'PYTHON'
+          import json
+          import os
+          from pathlib import Path
+
+          config = json.loads(Path(os.environ["RUNNER_TEMP"], "hofent-compose.json").read_text())
+          services = config["services"]
+          image = os.environ["IMAGE"]
+
+          def select(label, names):
+              for name in names:
+                  if name in services:
+                      return name
+              raise SystemExit(f"Missing {label} service; expected one of: {', '.join(names)}")
+
+          worker = select("Celery worker", ("celery_worker", "celery-worker", "celery", "worker"))
+          beat = select("Celery beat", ("celery_beat", "celery-beat", "beat"))
+          required = ("db", "redis", "server", worker, beat)
+
+          for name in required:
+              service = services[name]
+              if "build" in service:
+                  raise SystemExit(f"{name} must use a prebuilt image")
+              if not service.get("healthcheck") or service["healthcheck"].get("disable"):
+                  raise SystemExit(f"{name} must have an enabled healthcheck")
+
+          for name in ("server", worker, beat):
+              if services[name].get("image") != image:
+                  raise SystemExit(f"{name} must use the GHCR image built by this workflow")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              output.write(f"worker={worker}\nbeat={beat}\n")
+          PYTHON
 
           echo "Environment file generated successfully"
-          echo "Docker Compose file ready"
+          echo "Docker Compose services and healthchecks validated"
 
-      # Transfer both files using existing SSH credentials.
+      - name: Prepare private transfer directory
+        uses: appleboy/ssh-action@v1
+        with:
+          host: ${{ steps.ssh.outputs.host }}
+          username: ${{ steps.ssh.outputs.username }}
+          key_path: ${{ steps.ssh.outputs.key_path }}
+          fingerprint: ${{ env.DROPLET_SSH_FINGERPRINT }}
+          script: |
+            set -eu
+            umask 077
+            mkdir -p /opt/hofent/.incoming-${{ github.run_id }}-${{ github.run_attempt }}
+            chmod 700 /opt/hofent/.incoming-${{ github.run_id }}-${{ github.run_attempt }}
+
       - name: Transfer Docker Compose and environment to droplet
         uses: appleboy/scp-action@v1
         with:
@@ -265,19 +315,20 @@ jobs:
           username: ${{ steps.ssh.outputs.username }}
           key_path: ${{ steps.ssh.outputs.key_path }}
           fingerprint: ${{ env.DROPLET_SSH_FINGERPRINT }}
-          source: "deployment/docker-compose.next.yml,deployment/.env.next"
-          target: ${{ env.DROPLET_APP_DIR }}
+          source: "deployment/docker-compose.yml,deployment/.env"
+          target: /opt/hofent/.incoming-${{ github.run_id }}-${{ github.run_attempt }}
           strip_components: 1
           overwrite: true
 
-      - name: SSH in, migrate, deploy, healthcheck and rollback
+      - name: Deploy, healthcheck and roll back on failure
         uses: appleboy/ssh-action@v1
 
         env:
           IMAGE: ${{ needs.build-push.outputs.image }}
           GHCR_USERNAME: ${{ env.GHCR_USERNAME || github.actor }}
           GHCR_PAT: ${{ env.GHCR_PAT }}
-          DROPLET_APP_DIR: ${{ env.DROPLET_APP_DIR }}
+          WORKER_SERVICE: ${{ steps.deployment-files.outputs.worker }}
+          BEAT_SERVICE: ${{ steps.deployment-files.outputs.beat }}
 
         with:
           host: ${{ steps.ssh.outputs.host }}
@@ -286,7 +337,7 @@ jobs:
           fingerprint: ${{ env.DROPLET_SSH_FINGERPRINT }}
           command_timeout: 20m
 
-          envs: IMAGE,GHCR_USERNAME,GHCR_PAT,DROPLET_APP_DIR
+          envs: IMAGE,GHCR_USERNAME,GHCR_PAT,WORKER_SERVICE,BEAT_SERVICE
 
           script: |
             set -euo pipefail
@@ -294,257 +345,159 @@ jobs:
 
             echo "========== HOFENT PRODUCTION DEPLOYMENT =========="
 
-            : "${DROPLET_APP_DIR:?missing DROPLET_APP_DIR}"
             : "${IMAGE:?missing IMAGE}"
             : "${GHCR_USERNAME:?missing GHCR_USERNAME}"
             : "${GHCR_PAT:?missing GHCR_PAT}"
+            : "${WORKER_SERVICE:?missing WORKER_SERVICE}"
+            : "${BEAT_SERVICE:?missing BEAT_SERVICE}"
+            DEPLOY_IMAGE="$IMAGE"
+            # Compose must read IMAGE from the active .env, including after rollback.
+            unset IMAGE
 
-            cd "$DROPLET_APP_DIR"
+            APP_DIR=/opt/hofent
+            STAGING="$APP_DIR/.incoming-${{ github.run_id }}-${{ github.run_attempt }}"
+            cd "$APP_DIR"
 
-            NEXT_COMPOSE="docker-compose.next.yml"
-            NEXT_ENV=".env.next"
-            ACTIVE_COMPOSE="docker-compose.yml"
+            test -s "$STAGING/docker-compose.yml"
+            test -s "$STAGING/.env"
+            chmod 600 "$STAGING/.env"
 
-            if [ ! -f "$ACTIVE_COMPOSE" ] && [ -f compose.yml ]; then
-              ACTIVE_COMPOSE="compose.yml"
-            fi
-
-            if [ ! -s "$NEXT_COMPOSE" ]; then
-              echo "::error::Transferred Compose file not found"
-              exit 1
-            fi
-
-            if [ ! -s "$NEXT_ENV" ]; then
-              echo "::error::Transferred environment file not found"
-              exit 1
-            fi
-
-            chmod 600 "$NEXT_ENV"
-
-            echo "Docker Compose file received successfully"
-            echo "Environment file received successfully"
-            echo "Deploying image: $IMAGE"
-
-            # 1. Identify previous deployment.
-            PREV_IMAGE=""
-            PREV_CONTAINER=""
-            ENV_BACKUP=""
-            ENV_INSTALLED=0
-            SWAP_ATTEMPTED=0
+            HAD_PREVIOUS=0
+            PROMOTION_STARTED=0
+            STACK_ATTEMPTED=0
             DEPLOY_SUCCEEDED=0
+            LOGGED_IN=0
+            BACKUP_DIR=""
 
-            if [ -f "$ACTIVE_COMPOSE" ]; then
-              PREV_CONTAINER="$(docker compose \
-                -f "$ACTIVE_COMPOSE" \
-                ps -q server 2>/dev/null || true)"
+            if [ -e docker-compose.yml ] || [ -e .env ]; then
+              if [ ! -f docker-compose.yml ] || [ ! -f .env ]; then
+                echo "::error::Existing deployment has only one configuration file"
+                exit 1
+              fi
+              HAD_PREVIOUS=1
+              mkdir -p .rollback
+              chmod 700 .rollback
+              BACKUP_DIR="$(mktemp -d "$APP_DIR/.rollback/deploy.XXXXXXXX")"
+              install -m 600 docker-compose.yml "$BACKUP_DIR/docker-compose.yml"
+              install -m 600 .env "$BACKUP_DIR/.env"
+              echo "Previous configuration backed up in $BACKUP_DIR"
             fi
 
-            if [ -n "$PREV_CONTAINER" ]; then
-              PREV_IMAGE="$(docker inspect \
-                --format '{{.Config.Image}}' \
-                "$PREV_CONTAINER")"
-            fi
-
-            echo "Previous image: ${PREV_IMAGE:-none}"
-
-            # Restore the old environment and server if deployment fails.
             cleanup() {
-              RESULT=$?
+              result=$?
               trap - EXIT
               set +e
 
-              if [ "$DEPLOY_SUCCEEDED" -ne 1 ]; then
-                echo "========== DEPLOYMENT FAILED =========="
-
-                if [ "$ENV_INSTALLED" -eq 1 ] && [ -n "$ENV_BACKUP" ] && [ -f "$ENV_BACKUP" ]; then
-                  mv -f "$ENV_BACKUP" .env
-                  chmod 600 .env
-                  echo "Previous environment restored"
-                elif [ "$ENV_INSTALLED" -eq 1 ] && [ -z "$ENV_BACKUP" ]; then
-                  rm -f .env
+              if [ "$DEPLOY_SUCCEEDED" -ne 1 ] && [ "$PROMOTION_STARTED" -eq 1 ]; then
+                echo "========== DEPLOYMENT FAILED; ROLLING BACK =========="
+                stopped=1
+                if [ "$STACK_ATTEMPTED" -eq 1 ]; then
+                  docker compose --env-file .env -f docker-compose.yml down || stopped=0
                 fi
 
-                if [ "$SWAP_ATTEMPTED" -eq 1 ] && [ -n "$PREV_IMAGE" ] && [ -f "$ACTIVE_COMPOSE" ]; then
-                  echo "========== ROLLING BACK =========="
-
-                  if IMAGE="$PREV_IMAGE" docker compose \
-                    -f "$ACTIVE_COMPOSE" \
-                    up -d --no-deps --no-build --pull never server; then
-
-                    echo "Previous server restored"
-                  else
-                    echo "::error::Rollback failed"
+                if [ "$HAD_PREVIOUS" -eq 1 ]; then
+                  install -m 600 "$BACKUP_DIR/docker-compose.yml" docker-compose.yml
+                  install -m 600 "$BACKUP_DIR/.env" .env
+                  if [ "$STACK_ATTEMPTED" -eq 1 ]; then
+                    docker compose --env-file .env -f docker-compose.yml \
+                      up -d --no-build --pull never ||
+                      echo "::error::Previous stack could not be restarted"
                   fi
+                elif [ "$stopped" -eq 1 ]; then
+                  rm -f docker-compose.yml .env
+                else
+                  echo "::error::Could not stop the new stack; configuration files retained"
                 fi
               fi
 
-              if [ -n "$ENV_BACKUP" ]; then
-                rm -f "$ENV_BACKUP"
+              if [ "$LOGGED_IN" -eq 1 ]; then
+                docker logout ghcr.io >/dev/null 2>&1 || true
               fi
-
-              rm -f "$NEXT_ENV"
-
-              exit "$RESULT"
+              rm -f "$STAGING/docker-compose.yml" "$STAGING/.env"
+              rmdir "$STAGING" 2>/dev/null || true
+              exit "$result"
             }
-
             trap cleanup EXIT
 
-            # 2. Back up existing application environment.
-            if [ -f .env ]; then
-              ENV_BACKUP="$(mktemp .env.backup.XXXXXX)"
-              chmod 600 "$ENV_BACKUP"
-              cp .env "$ENV_BACKUP"
-            fi
-
-            # 3. Install the new environment.
-            mv -f "$NEXT_ENV" .env
-            chmod 600 .env
-            ENV_INSTALLED=1
-
-            export IMAGE
-
-            # 4. Validate Docker Compose configuration.
-            echo "========== VALIDATING DOCKER COMPOSE =========="
-
-            docker compose -f "$NEXT_COMPOSE" config --quiet
-
-            SERVICES="$(docker compose \
-              -f "$NEXT_COMPOSE" config --services)"
-
-            if ! grep -Fxq server <<< "$SERVICES"; then
-              echo "::error::Compose file must contain a server service"
-              exit 1
-            fi
-
-            if ! grep -Fxq db <<< "$SERVICES"; then
-              echo "::error::Compose file must contain a db service"
-              exit 1
-            fi
-
-            SERVER_IMAGES="$(docker compose \
-              -f "$NEXT_COMPOSE" config --images server)"
-
-            if ! grep -Fxq "$IMAGE" <<< "$SERVER_IMAGES"; then
-              echo "::error::Server service must use the IMAGE variable"
-              exit 1
-            fi
-
-            # 5. Authenticate with GitHub Container Registry.
-            echo "========== AUTHENTICATING WITH GHCR =========="
+            PROMOTION_STARTED=1
+            mv -f "$STAGING/docker-compose.yml" docker-compose.yml
+            mv -f "$STAGING/.env" .env
+            chmod 600 docker-compose.yml .env
+            docker compose --env-file .env -f docker-compose.yml config --quiet
 
             printf '%s\n' "$GHCR_PAT" | docker login ghcr.io \
-              -u "$GHCR_USERNAME" \
-              --password-stdin
+              -u "$GHCR_USERNAME" --password-stdin
+            LOGGED_IN=1
+            docker pull "$DEPLOY_IMAGE"
+            docker logout ghcr.io >/dev/null
+            LOGGED_IN=0
 
-            # 6. Pull the new application image.
-            echo "========== PULLING IMAGE =========="
+            wait_healthy() {
+              service="$1"
+              for i in $(seq 1 30); do
+                container="$(docker compose --env-file .env \
+                  -f docker-compose.yml ps -q "$service")"
+                status="missing"
+                if [ -n "$container" ]; then
+                  status="$(docker inspect \
+                    --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}missing{{end}}' \
+                    "$container" 2>/dev/null || echo missing)"
+                fi
+                echo "$service health [$i/30]: $status"
+                [ "$status" = healthy ] && return 0
+                sleep 2
+              done
+              echo "::error::$service failed its healthcheck"
+              return 1
+            }
 
-            docker compose -f "$NEXT_COMPOSE" pull server
+            echo "========== STARTING POSTGRESQL AND REDIS =========="
+            STACK_ATTEMPTED=1
+            docker compose --env-file .env -f docker-compose.yml \
+              up -d --no-deps --no-build db redis
+            wait_healthy db
+            wait_healthy redis
 
-            # 7. Start PostgreSQL and wait for healthcheck.
-            echo "========== STARTING DATABASE =========="
+            echo "========== RUNNING DJANGO MIGRATIONS =========="
+            docker compose --env-file .env -f docker-compose.yml \
+              run --rm --no-deps --pull never \
+              server python manage.py migrate --noinput
 
-            docker compose -f "$NEXT_COMPOSE" up -d db
+            echo "========== DEPLOYING APPLICATION =========="
+            docker compose --env-file .env -f docker-compose.yml \
+              up -d --no-deps --no-build --pull never \
+              server "$WORKER_SERVICE" "$BEAT_SERVICE"
+            wait_healthy server
+            wait_healthy "$WORKER_SERVICE"
+            wait_healthy "$BEAT_SERVICE"
 
-            db_status="starting"
-
-            for i in $(seq 1 30); do
-              DB_CONTAINER="$(docker compose \
-                -f "$NEXT_COMPOSE" ps -q db)"
-
-              db_status="$(docker inspect \
-                --format='{{.State.Health.Status}}' \
-                "$DB_CONTAINER" 2>/dev/null || echo starting)"
-
-              echo "Database health [$i/30]: $db_status"
-
-              [ "$db_status" = "healthy" ] && break
-
-              sleep 2
-            done
-
-            if [ "$db_status" != "healthy" ]; then
-              echo "::error::Database is not healthy"
-              exit 1
-            fi
-
-            # 8. Run Django migrations with the new image.
-            echo "========== RUNNING MIGRATIONS =========="
-
-            if ! docker compose -f "$NEXT_COMPOSE" \
-              run --rm --no-deps server \
-              python manage.py migrate --noinput; then
-
-              echo "::error::Database migration failed"
-              exit 1
-            fi
-
-            # 9. Deploy the new application container.
-            echo "========== DEPLOYING SERVER =========="
-
-            SWAP_ATTEMPTED=1
-
-            if ! docker compose -f "$NEXT_COMPOSE" \
-              up -d --no-deps --no-build server; then
-
-              echo "::error::Server deployment failed"
-              exit 1
-            fi
-
-            # 10. Wait for application healthcheck.
-            echo "========== CHECKING SERVER HEALTH =========="
-
-            health_status="starting"
-
-            for i in $(seq 1 30); do
-              SERVER_CONTAINER="$(docker compose \
-                -f "$NEXT_COMPOSE" ps -q server)"
-
-              health_status="$(docker inspect \
-                --format='{{.State.Health.Status}}' \
-                "$SERVER_CONTAINER" 2>/dev/null || echo starting)"
-
-              echo "Server health [$i/30]: $health_status"
-
-              [ "$health_status" = "healthy" ] && break
-              [ "$health_status" = "unhealthy" ] && break
-
-              sleep 2
-            done
-
-            if [ "$health_status" != "healthy" ]; then
-              echo "::error::Server failed healthcheck"
-              exit 1
-            fi
-
-            # 11. Promote successful Compose configuration.
-            echo "========== SAVING DEPLOYMENT =========="
-
-            if [ -f "$ACTIVE_COMPOSE" ]; then
-              cp "$ACTIVE_COMPOSE" docker-compose.previous.yml
-            fi
-
-            mv -f "$NEXT_COMPOSE" "$ACTIVE_COMPOSE"
-
+            docker compose --env-file .env -f docker-compose.yml ps
             DEPLOY_SUCCEEDED=1
+            echo "========== DEPLOYMENT SUCCESSFUL: $DEPLOY_IMAGE =========="
 
-            # 12. Cleanup dangling Docker images.
-            echo "========== CLEANING UP =========="
-
-            docker image prune -f || true
-
-            # 13. Display deployment status.
-            docker compose -f "$ACTIVE_COMPOSE" ps
-
-            echo "========== DEPLOYMENT SUCCESSFUL =========="
-            echo "Running image: $IMAGE"
+      - name: Remove staged files from droplet
+        if: always() && steps.ssh.outcome == 'success'
+        uses: appleboy/ssh-action@v1
+        with:
+          host: ${{ steps.ssh.outputs.host }}
+          username: ${{ steps.ssh.outputs.username }}
+          key_path: ${{ steps.ssh.outputs.key_path }}
+          fingerprint: ${{ env.DROPLET_SSH_FINGERPRINT }}
+          script: |
+            set -eu
+            staging=/opt/hofent/.incoming-${{ github.run_id }}-${{ github.run_attempt }}
+            if [ -d "$staging" ]; then
+              rm -f "$staging/docker-compose.yml" "$staging/.env"
+              rmdir "$staging"
+            fi
 
       # Never retain the environment file or private key on the runner.
       - name: Cleanup runner secrets
         if: always()
         shell: bash
         run: |
-          rm -f deployment/.env.next
+          rm -f deployment/.env
+          rm -f "$RUNNER_TEMP/hofent-compose.json"
           rm -f "$RUNNER_TEMP/hofent_django_deploy_key"
 
   notify-pr:

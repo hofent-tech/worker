@@ -4,39 +4,105 @@ name: Hofent Django Prod Deploy
 "on":
   repository_dispatch:
     types: [hofent-django-prod-deploy]
-  workflow_dispatch: {}
+
+  workflow_dispatch:
+    inputs:
+      repository:
+        description: "Hofent source repository (OWNER/REPO)"
+        required: true
+        type: string
+      ref:
+        description: "Branch, tag or commit SHA"
+        required: true
+        default: main
+        type: string
 
 permissions:
   contents: read
   packages: write
 
+concurrency:
+  group: hofent-django-production
+  cancel-in-progress: false
+
 jobs:
   build-push:
     name: Build image & push to GHCR
     runs-on: ubuntu-latest
+
     outputs:
       image: ${{ steps.meta.outputs.image }}
       base: ${{ steps.meta.outputs.base }}
       sha: ${{ steps.meta.outputs.sha }}
 
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout private source repository
+        uses: actions/checkout@v4
         with:
-          repository: ${{ github.event.client_payload.repository }}
-          ref: ${{ github.event.client_payload.ref }}
+          repository: ${{ github.event.client_payload.repository || inputs.repository }}
+          ref: ${{ github.event.client_payload.sha || github.event.client_payload.ref || inputs.ref }}
           token: ${{ secrets.HOFENT_PRIVATE_REPO_PAT }}
+          persist-credentials: false
 
       - name: Set image tags
         id: meta
         shell: bash
         run: |
-          SHA="${{ github.event.client_payload.sha || github.sha }}"
+          SHA="$(git rev-parse HEAD)"
           SHA="${SHA:0:12}"
+
           OWNER_LC="$(echo '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')"
           BASE="ghcr.io/${OWNER_LC}/hofent-django"
+
           echo "image=${BASE}:${SHA}" >> "$GITHUB_OUTPUT"
           echo "base=${BASE}" >> "$GITHUB_OUTPUT"
           echo "sha=${SHA}" >> "$GITHUB_OUTPUT"
+
+      # Find production Docker Compose configuration.
+      - name: Prepare Docker Compose file
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          COMPOSE_FILE=""
+
+          for file in \
+            docker-compose.prod.yml \
+            docker-compose.prod.yaml \
+            compose.prod.yml \
+            compose.prod.yaml \
+            docker-compose.yml \
+            docker-compose.yaml \
+            compose.yml \
+            compose.yaml
+          do
+            if [ -f "$file" ]; then
+              COMPOSE_FILE="$file"
+              break
+            fi
+          done
+
+          if [ -z "$COMPOSE_FILE" ]; then
+            echo "::error::Docker Compose file not found in source repository"
+            exit 1
+          fi
+
+          echo "Using Compose file: $COMPOSE_FILE"
+
+          mkdir -p "$RUNNER_TEMP/hofent-deployment"
+
+          cp "$COMPOSE_FILE" \
+            "$RUNNER_TEMP/hofent-deployment/docker-compose.next.yml"
+
+      # Share Compose file with the deployment job.
+      - name: Upload Docker Compose artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: hofent-deployment
+          path: ${{ runner.temp }}/hofent-deployment/docker-compose.next.yml
+          if-no-files-found: error
+          retention-days: 7
+          overwrite: true
 
       - uses: docker/setup-buildx-action@v3
 
@@ -53,13 +119,13 @@ jobs:
           context: .
           push: true
           tags: |
-            ${{ steps.meta.outputs.base }}:${{ steps.meta.outputs.sha }}
+            ${{ steps.meta.outputs.image }}
             ${{ steps.meta.outputs.base }}:latest
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
   deploy:
-    name: Migrate, swap & healthcheck on droplet
+    name: Transfer Compose, migrate, deploy & healthcheck
     needs: build-push
     runs-on: ubuntu-latest
     environment: production
@@ -80,12 +146,16 @@ jobs:
         id: ssh
         shell: bash
         run: |
-          : "${DROPLET_HOST:?missing DROPLET_HOST from Infisical}"
-          : "${DROPLET_USER:?missing DROPLET_USER from Infisical}"
-          : "${DROPLET_SSH_KEY:?missing DROPLET_SSH_KEY from Infisical}"
-          : "${DROPLET_APP_DIR:?missing DROPLET_APP_DIR from Infisical}"
+          set -euo pipefail
+
+          : "${DROPLET_HOST:?missing DROPLET_HOST}"
+          : "${DROPLET_USER:?missing DROPLET_USER}"
+          : "${DROPLET_SSH_KEY:?missing DROPLET_SSH_KEY}"
+          : "${DROPLET_APP_DIR:?missing DROPLET_APP_DIR}"
+          : "${GHCR_PAT:?missing GHCR_PAT}"
 
           key_path="$RUNNER_TEMP/hofent_django_deploy_key"
+
           printf '%b\n' "$DROPLET_SSH_KEY" > "$key_path"
           chmod 600 "$key_path"
 
@@ -100,12 +170,34 @@ jobs:
             echo "key_path=$key_path"
           } >> "$GITHUB_OUTPUT"
 
-      - name: SSH in, migrate, swap server, healthcheck, rollback on failure
+      # Download the Compose file from the build job.
+      - name: Download Docker Compose artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: hofent-deployment
+          path: deployment
+
+      # Automatically copy Compose to the production droplet.
+      # Existing active Compose file is not overwritten yet.
+      - name: Transfer Docker Compose to droplet
+        uses: appleboy/scp-action@v1
+        with:
+          host: ${{ steps.ssh.outputs.host }}
+          username: ${{ steps.ssh.outputs.username }}
+          key_path: ${{ steps.ssh.outputs.key_path }}
+          fingerprint: ${{ env.DROPLET_SSH_FINGERPRINT }}
+          source: "deployment/docker-compose.next.yml"
+          target: ${{ env.DROPLET_APP_DIR }}
+          strip_components: 1
+          overwrite: true
+
+      - name: SSH in, migrate, deploy, healthcheck and rollback
         uses: appleboy/ssh-action@v1
+
         env:
           IMAGE: ${{ needs.build-push.outputs.image }}
           IMAGE_BASE: ${{ needs.build-push.outputs.base }}
-          GHCR_USERNAME: ${{ github.actor }}
+          GHCR_USERNAME: ${{ env.GHCR_USERNAME || github.actor }}
           GHCR_PAT: ${{ env.GHCR_PAT }}
           DROPLET_APP_DIR: ${{ env.DROPLET_APP_DIR }}
 
@@ -113,26 +205,42 @@ jobs:
           host: ${{ steps.ssh.outputs.host }}
           username: ${{ steps.ssh.outputs.username }}
           key_path: ${{ steps.ssh.outputs.key_path }}
+          fingerprint: ${{ env.DROPLET_SSH_FINGERPRINT }}
+          command_timeout: 20m
+
           envs: IMAGE,IMAGE_BASE,GHCR_USERNAME,GHCR_PAT,DROPLET_APP_DIR
 
           script: |
             set -euo pipefail
 
+            echo "========== HOFENT PRODUCTION DEPLOYMENT =========="
+
             : "${DROPLET_APP_DIR:?missing DROPLET_APP_DIR}"
+            : "${IMAGE:?missing IMAGE}"
+            : "${GHCR_PAT:?missing GHCR_PAT}"
+            : "${GHCR_USERNAME:?missing GHCR_USERNAME}"
 
             cd "$DROPLET_APP_DIR"
 
-            # Only Docker Compose configuration is required.
-            # No Git repository or source code is needed.
+            NEXT_COMPOSE="docker-compose.next.yml"
+            ACTIVE_COMPOSE="docker-compose.yml"
 
-            if ! test -f docker-compose.yml && ! test -f compose.yml; then
-              echo "::error::Docker Compose file not found in $DROPLET_APP_DIR"
-              ls -la "$DROPLET_APP_DIR"
+            # Support existing installations using compose.yml.
+            if [ ! -f "$ACTIVE_COMPOSE" ] && [ -f compose.yml ]; then
+              ACTIVE_COMPOSE="compose.yml"
+            fi
+
+            if [ ! -f "$NEXT_COMPOSE" ]; then
+              echo "::error::Transferred Docker Compose file not found"
               exit 1
             fi
 
+            echo "Docker Compose file received successfully"
+            echo "Deploying image: $IMAGE"
+
+            # 1. Load Infisical authentication credentials.
             if ! test -r /etc/infisical.env; then
-              echo "/etc/infisical.env is not readable by $(whoami). Fix ownership/permissions or deploy as a user that can read it."
+              echo "::error::/etc/infisical.env is not readable by $(whoami)"
               exit 1
             fi
 
@@ -140,66 +248,184 @@ jobs:
             . /etc/infisical.env
             set +a
 
-            : "${INFISICAL_CLIENT_ID:?missing INFISICAL_CLIENT_ID in /etc/infisical.env}"
-            : "${INFISICAL_CLIENT_SECRET:?missing INFISICAL_CLIENT_SECRET in /etc/infisical.env}"
-            : "${INFISICAL_PROJECT_ID:?missing INFISICAL_PROJECT_ID in /etc/infisical.env}"
+            : "${INFISICAL_CLIENT_ID:?missing INFISICAL_CLIENT_ID}"
+            : "${INFISICAL_CLIENT_SECRET:?missing INFISICAL_CLIENT_SECRET}"
+            : "${INFISICAL_PROJECT_ID:?missing INFISICAL_PROJECT_ID}"
 
             export INFISICAL_DISABLE_UPDATE_CHECK=true
 
-            export INFISICAL_TOKEN="$(infisical login --method=universal-auth --client-id="$INFISICAL_CLIENT_ID" --client-secret="$INFISICAL_CLIENT_SECRET" --plain --silent)"
+            echo "========== AUTHENTICATING WITH INFISICAL =========="
 
-            infisical export --silent --token="$INFISICAL_TOKEN" --projectId="$INFISICAL_PROJECT_ID" --env=prod --path=/backend --format=dotenv > .env.tmp
+            INFISICAL_TOKEN="$(infisical login \
+              --method=universal-auth \
+              --client-id="$INFISICAL_CLIENT_ID" \
+              --client-secret="$INFISICAL_CLIENT_SECRET" \
+              --plain \
+              --silent)"
 
+            export INFISICAL_TOKEN
+
+            # 2. Fetch production environment variables.
+            echo "========== FETCHING PRODUCTION ENVIRONMENT =========="
+
+            umask 077
+
+            infisical export \
+              --silent \
+              --token="$INFISICAL_TOKEN" \
+              --projectId="$INFISICAL_PROJECT_ID" \
+              --env=prod \
+              --path=/backend \
+              --format=dotenv > .env.tmp
+
+            if [ ! -s .env.tmp ]; then
+              echo "::error::Infisical returned an empty environment file"
+              rm -f .env.tmp
+              exit 1
+            fi
+
+            chmod 600 .env.tmp
             mv .env.tmp .env
-            chmod 600 .env
-
-            echo "$GHCR_PAT" | docker login ghcr.io -u "$GHCR_USERNAME" --password-stdin
-
-            # 1. Save previous image for rollback.
-            PREV_IMAGE="$(docker compose ps --format '{{.Image}}' server 2>/dev/null | head -n1 || true)"
-            echo "previous image: ${PREV_IMAGE:-<none>}"
 
             export IMAGE
 
-            # 2. Pull new image.
-            docker compose pull server
+            # 3. Validate the transferred Compose configuration.
+            echo "========== VALIDATING DOCKER COMPOSE =========="
 
-            # 2a. Ensure database is up and healthy.
-            docker compose up -d db
+            docker compose -f "$NEXT_COMPOSE" config --quiet
+
+            SERVICES="$(docker compose -f "$NEXT_COMPOSE" config --services)"
+
+            if ! grep -Fxq server <<< "$SERVICES"; then
+              echo "::error::Compose file must contain a service named server"
+              exit 1
+            fi
+
+            if ! grep -Fxq db <<< "$SERVICES"; then
+              echo "::error::Compose file must contain a service named db"
+              exit 1
+            fi
+
+            SERVER_IMAGES="$(docker compose -f "$NEXT_COMPOSE" config --images server)"
+
+            if ! grep -Fxq "$IMAGE" <<< "$SERVER_IMAGES"; then
+              echo "::error::The server service must use the IMAGE variable"
+              exit 1
+            fi
+
+            # 4. Authenticate with GHCR.
+            echo "========== AUTHENTICATING WITH GHCR =========="
+
+            printf '%s\n' "$GHCR_PAT" | docker login ghcr.io \
+              -u "$GHCR_USERNAME" \
+              --password-stdin
+
+            # 5. Save previous image for rollback.
+            PREV_IMAGE=""
+            PREV_CONTAINER=""
+
+            if [ -f "$ACTIVE_COMPOSE" ]; then
+              PREV_CONTAINER="$(docker compose \
+                -f "$ACTIVE_COMPOSE" \
+                ps --status running -q server 2>/dev/null || true)"
+            fi
+
+            if [ -n "$PREV_CONTAINER" ]; then
+              PREV_IMAGE="$(docker inspect \
+                --format '{{.Config.Image}}' \
+                "$PREV_CONTAINER")"
+            fi
+
+            echo "Previous image: ${PREV_IMAGE:-none}"
+
+            # Roll back using the previous Compose file and image.
+            rollback() {
+              echo "========== ROLLING BACK =========="
+
+              if [ -n "$PREV_IMAGE" ] && [ -f "$ACTIVE_COMPOSE" ]; then
+                if IMAGE="$PREV_IMAGE" docker compose \
+                  -f "$ACTIVE_COMPOSE" \
+                  up -d --no-deps --no-build server; then
+
+                  echo "Previous server image restored"
+                else
+                  echo "::error::Rollback failed"
+                fi
+              else
+                echo "No previous deployment available for rollback"
+              fi
+            }
+
+            # 6. Pull the new image from GHCR.
+            echo "========== PULLING IMAGE =========="
+
+            docker compose -f "$NEXT_COMPOSE" pull server
+
+            # 7. Start PostgreSQL.
+            echo "========== STARTING DATABASE =========="
+
+            docker compose -f "$NEXT_COMPOSE" up -d db
+
+            db_status="starting"
 
             for i in $(seq 1 30); do
-              db_status="$(docker inspect --format='{{.State.Health.Status}}' "$(docker compose ps -q db)" 2>/dev/null || echo starting)"
-              echo "db health[$i]: $db_status"
+              DB_CONTAINER="$(docker compose \
+                -f "$NEXT_COMPOSE" ps -q db)"
+
+              db_status="$(docker inspect \
+                --format='{{.State.Health.Status}}' \
+                "$DB_CONTAINER" 2>/dev/null || echo starting)"
+
+              echo "Database health [$i/30]: $db_status"
+
               [ "$db_status" = "healthy" ] && break
+
               sleep 2
             done
 
             if [ "$db_status" != "healthy" ]; then
-              echo "::error::db not healthy, aborting deploy"
+              echo "::error::Database is not healthy. Deployment aborted."
               exit 1
             fi
 
-            # 3. Run migrations before replacing the server.
-            if ! docker compose run --rm server python manage.py migrate --noinput; then
-              echo "::error::migrate failed on new image, aborting deploy"
+            # 8. Run Django migrations using the new image.
+            echo "========== RUNNING MIGRATIONS =========="
+
+            if ! docker compose -f "$NEXT_COMPOSE" \
+              run --rm --no-deps server \
+              python manage.py migrate --noinput; then
+
+              echo "::error::Migration failed. Deployment aborted."
               exit 1
             fi
 
-            # 4. Replace server container with the new image.
-            if ! docker compose up -d --no-deps --remove-orphans server; then
-              echo "::error::compose up failed, rolling back"
+            # 9. Replace the existing server container.
+            echo "========== DEPLOYING SERVER =========="
 
-              if [ -n "$PREV_IMAGE" ]; then
-                IMAGE="$PREV_IMAGE" docker compose up -d --no-deps server || true
-              fi
+            if ! docker compose -f "$NEXT_COMPOSE" \
+              up -d --no-deps --no-build server; then
+
+              echo "::error::Server deployment failed"
+
+              rollback
 
               exit 1
             fi
 
-            # 5. Wait for healthcheck and rollback on failure.
+            # 10. Wait for application healthcheck.
+            echo "========== CHECKING SERVER HEALTH =========="
+
+            health_status="starting"
+
             for i in $(seq 1 30); do
-              health_status="$(docker inspect --format='{{.State.Health.Status}}' "$(docker compose ps -q server)" 2>/dev/null || echo starting)"
-              echo "health[$i]: $health_status"
+              SERVER_CONTAINER="$(docker compose \
+                -f "$NEXT_COMPOSE" ps -q server)"
+
+              health_status="$(docker inspect \
+                --format='{{.State.Health.Status}}' \
+                "$SERVER_CONTAINER" 2>/dev/null || echo starting)"
+
+              echo "Server health [$i/30]: $health_status"
 
               [ "$health_status" = "healthy" ] && break
               [ "$health_status" = "unhealthy" ] && break
@@ -208,30 +434,48 @@ jobs:
             done
 
             if [ "$health_status" != "healthy" ]; then
-              echo "::error::server unhealthy after deploy, rolling back to $PREV_IMAGE"
+              echo "::error::Server failed healthcheck"
 
-              if [ -n "$PREV_IMAGE" ]; then
-                IMAGE="$PREV_IMAGE" docker compose up -d --no-deps server
-              fi
+              rollback
 
               exit 1
             fi
 
-            # 6. Cleanup dangling images, keep volumes.
+            # 11. Promote the new Compose file only after success.
+            echo "========== SAVING DEPLOYMENT CONFIGURATION =========="
+
+            if [ -f "$ACTIVE_COMPOSE" ]; then
+              cp "$ACTIVE_COMPOSE" docker-compose.previous.yml
+            fi
+
+            mv "$NEXT_COMPOSE" "$ACTIVE_COMPOSE"
+
+            # 12. Clean up dangling Docker images.
+            echo "========== CLEANING UP =========="
+
             docker image prune -f
+
+            # 13. Display final container status.
+            docker compose -f "$ACTIVE_COMPOSE" ps
+
+            echo "========== DEPLOYMENT SUCCESSFUL =========="
+            echo "Running image: $IMAGE"
 
   notify-pr:
     name: Comment deployment status on PR
     needs: deploy
+
     if: |
       always() &&
       github.event.client_payload.pr_number != null
+
     runs-on: ubuntu-latest
 
     env:
       PRIVATE_REPO: ${{ github.event.client_payload.repository }}
       PR_NUMBER: ${{ github.event.client_payload.pr_number }}
       SHA: ${{ github.event.client_payload.sha }}
+      REPO_PAT: ${{ secrets.HOFENT_PRIVATE_REPO_PAT }}
 
     steps:
       - name: Comment deployment status on PR (success)
@@ -240,12 +484,10 @@ jobs:
           set -euo pipefail
 
           curl -fsS -X POST \
-            -H "Authorization: token ${{ secrets.HOFENT_PRIVATE_REPO_PAT }}" \
+            -H "Authorization: token $REPO_PAT" \
             -H "Accept: application/vnd.github+json" \
             "https://api.github.com/repos/${PRIVATE_REPO}/issues/${PR_NUMBER}/comments" \
             -d "$(jq -cn \
-              --arg sha "$SHA" \
-              --arg run "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
               '{body:("✅ Production deployment succeeded")}')"
 
       - name: Comment deployment status on PR (failure)
@@ -254,10 +496,8 @@ jobs:
           set -euo pipefail
 
           curl -fsS -X POST \
-            -H "Authorization: token ${{ secrets.HOFENT_PRIVATE_REPO_PAT }}" \
+            -H "Authorization: token $REPO_PAT" \
             -H "Accept: application/vnd.github+json" \
             "https://api.github.com/repos/${PRIVATE_REPO}/issues/${PR_NUMBER}/comments" \
             -d "$(jq -cn \
-              --arg sha "$SHA" \
-              --arg run "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
               '{body:("❌ Production deployment failed")}')"

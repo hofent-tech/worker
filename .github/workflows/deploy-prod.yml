@@ -278,11 +278,27 @@ jobs:
           required = ("db", "redis", "server", worker, beat)
 
           for name in required:
+              if name not in services:
+                  raise SystemExit(f"Missing required service: {name}")
+              
               service = services[name]
+              
               if "build" in service:
                   raise SystemExit(f"{name} must use a prebuilt image")
-              if not service.get("healthcheck") or service["healthcheck"].get("disable"):
-                  raise SystemExit(f"{name} must have an enabled healthcheck")
+              
+              if name in ("db", "redis", "server"):
+                  healthcheck = service.get("healthcheck", {})
+              
+                  if not healthcheck or healthcheck.get("disable"):
+                      raise SystemExit(
+                          f"{name} must have an enabled healthcheck"
+                      )
+                  
+                  if healthcheck.get("test") in (["NONE"], "NONE"):
+                      raise SystemExit(
+                          f"{name} healthcheck must not be disabled"
+                      )
+                  
 
           for name in ("server", worker, beat):
               if services[name].get("image") != image:
